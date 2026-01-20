@@ -6,6 +6,187 @@ import google.generativeai as genai
 from google.generativeai import GenerativeModel
 from PIL import Image
 from io import BytesIO
+import json
+import base64
+import io
+import requests
+
+
+class GeminiHTTPImageAPI:
+    """通过 HTTP 调用 Gemini（可自定义 base_url）"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"default": "Create a picture of a nano banana dish in a fancy restaurant with a Gemini theme", "multiline": True}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 4, "step": 1}),
+                "base_url": ("STRING", {"default": "https://generativelanguage.googleapis.com", "placeholder": "API Base URL"}),
+                "api_key": ("STRING", {"default": "", "placeholder": "Gemini API Key"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"default": None}),
+                "model": ("STRING", {"default": "gemini-2.0-flash-exp", "options": ["gemini-2.0-flash-exp", "gemini-1.5-flash", "gemini-1.5-pro"]}),
+                "timeout": ("INT", {"default": 120, "min": 30, "max": 600, "step": 10}),
+                "image_urls": ("STRING", {"default": "", "multiline": True, "placeholder": "每行一个图片 URL"}),
+                "aspect_ratio": ("STRING", {"default": "", "placeholder": "宽高比，如：1:1,4:3,9:16,16:9,21:9"}),
+                "image_size": ("STRING", {"default": "", "placeholder": "图片尺寸", "options": ["", "1K", "2K", "4K"]}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "info")
+    FUNCTION = "smart_generate"
+    CATEGORY = "image generation"
+
+    def smart_generate(self, prompt, num_images, base_url, api_key, image=None, model="gemini-2.0-flash-exp", timeout=120, image_urls="", aspect_ratio="", image_size=""):
+        if not api_key:
+            raise Exception("Gemini API Key 未设置")
+        if not base_url:
+            raise Exception("Base URL 未设置")
+
+        return self._generate(prompt, num_images, base_url, api_key, model, timeout, image, image_urls, aspect_ratio, image_size)
+
+    def _generate(self, prompt, num_images, base_url, api_key, model, timeout, image, image_urls, aspect_ratio="", image_size=""):
+        all_images = []
+        import concurrent.futures
+
+        base_inline_part = None
+        if image is not None:
+            if isinstance(image, torch.Tensor):
+                input_image = image[0] if len(image.shape) == 4 else image
+                image_array = input_image.cpu().numpy()
+                if image_array.max() <= 1.0:
+                    image_array = (image_array * 255).astype(np.uint8)
+                pil_image = Image.fromarray(image_array)
+            else:
+                pil_image = image
+
+            if pil_image.mode != 'RGB':
+                pil_image = pil_image.convert('RGB')
+
+            buffer = io.BytesIO()
+            pil_image.save(buffer, format='PNG')
+            b64_img = base64.b64encode(buffer.getvalue()).decode('utf-8')
+            base_inline_part = {"inlineData": {"mimeType": "image/png", "data": b64_img}}
+
+        def generate_single(idx):
+            try:
+                current_prompt = self._generate_prompt_variant(prompt, idx)
+                parts = [{"text": current_prompt}]
+                if base_inline_part is not None:
+                    parts.append(base_inline_part)
+                parts.extend(self._image_parts_from_urls(image_urls, timeout))
+                contents = [{"role": "user", "parts": parts}]
+                resp_json = self._request_gemini(contents, base_url, api_key, model, timeout, aspect_ratio, image_size)
+                images = self._extract_images_from_response(resp_json)
+                return images
+            except Exception as e:
+                print(f"生成第 {idx + 1} 张图片失败: {e}")
+                error_image = np.zeros((64, 64, 3), dtype=np.float32)
+                error_image[:, :, 0] = 1.0
+                return [error_image]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(num_images, 2)) as executor:
+            futures = [executor.submit(generate_single, i) for i in range(num_images)]
+            for future in concurrent.futures.as_completed(futures):
+                all_images.extend(future.result() or [])
+
+        if not all_images:
+            raise Exception("没有成功生成任何图片")
+
+        first_image = all_images[0]
+        for i, img in enumerate(all_images):
+            if img.shape != first_image.shape:
+                temp_img = Image.fromarray((img * 255).astype(np.uint8))
+                temp_img = temp_img.resize((first_image.shape[1], first_image.shape[0]))
+                all_images[i] = np.array(temp_img).astype(np.float32) / 255.0
+
+        batch_images = np.stack(all_images, axis=0)
+        image_tensor = torch.from_numpy(batch_images)
+        mode_label = "图像编辑" if base_inline_part is not None else "T2I"
+        info = f"Gemini HTTP {mode_label} 成功，{len(all_images)} 张，模型: {model}"
+        return (image_tensor, info)
+
+    def _request_gemini(self, contents, base_url, api_key, model, timeout, aspect_ratio="", image_size=""):
+        url = f"{base_url.rstrip('/')}/v1beta/models/{model}:generateContent"
+        payload = {
+            "contents": contents,
+            "generationConfig": {"temperature": 0.8, "topP": 0.9, "topK": 40}
+        }
+        
+        # 添加图片配置（如果提供）
+        image_config = {}
+        if aspect_ratio and aspect_ratio.strip():
+            image_config["aspectRatio"] = aspect_ratio.strip()
+        if image_size and image_size.strip():
+            image_config["imageSize"] = image_size.strip()
+        
+        if image_config:
+            payload["generationConfig"]["imageConfig"] = image_config
+        
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "x-goog-api-key": api_key # 兼容官方 api key 传递方式
+        }
+        response = requests.post(url, headers=headers, json=payload, timeout=timeout, verify=False)
+        response.raise_for_status()
+        return response.json()
+
+    def _image_parts_from_urls(self, image_urls, timeout):
+        urls = [u.strip() for u in (image_urls or "").splitlines() if u.strip()]
+        parts = []
+        for u in urls:
+            try:
+                r = requests.get(u, timeout=timeout, verify=False)
+                r.raise_for_status()
+                mime = r.headers.get("Content-Type", "image/png") or "image/png"
+                b64_img = base64.b64encode(r.content).decode('utf-8')
+                parts.append({"inlineData": {"mimeType": mime, "data": b64_img}})
+            except Exception as e:
+                print(f"下载外部图片失败: {u} {e}")
+        return parts
+
+    def _extract_images_from_response(self, resp_json):
+        candidates = resp_json.get("candidates") or []
+        if not candidates:
+            raise Exception("响应中没有 candidates")
+
+        images = []
+        for cand in candidates:
+            parts = (cand.get("content") or {}).get("parts") or []
+            for part in parts:
+                inline_data = part.get("inlineData") or part.get("inline_data")
+                if not inline_data:
+                    continue
+                data_b64 = inline_data.get("data")
+                if not data_b64:
+                    continue
+                try:
+                    image_bytes = base64.b64decode(data_b64)
+                    pil_image = Image.open(BytesIO(image_bytes))
+                    if pil_image.mode != 'RGB':
+                        pil_image = pil_image.convert('RGB')
+                    images.append(np.array(pil_image).astype(np.float32) / 255.0)
+                except Exception as e:
+                    print(f"解析图像失败: {e}")
+                    continue
+
+        if not images:
+            raise Exception("响应中未找到图像数据")
+        return images
+
+    def _generate_prompt_variant(self, base_prompt, index):
+        if index == 0:
+            return base_prompt
+        variations = [
+            f"{base_prompt} with enhanced lighting",
+            f"{base_prompt} in a different style",
+            f"{base_prompt} with artistic interpretation",
+            f"{base_prompt} with creative elements"
+        ]
+        return variations[index % len(variations)]
 
 
 class GeminiSmartAPI:
@@ -702,10 +883,12 @@ class OpenAIStyleSmartAPI:
 # 节点注册
 NODE_CLASS_MAPPINGS = {
     "GeminiSmartAPI": GeminiSmartAPI,
-    "OpenAIStyleSmartAPI": OpenAIStyleSmartAPI
+    "OpenAIStyleSmartAPI": OpenAIStyleSmartAPI,
+    "GeminiHTTPImageAPI": GeminiHTTPImageAPI,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "GeminiSmartAPI": "Gemini 智能图片生成 API",
-    "OpenAIStyleSmartAPI": "OpenAI 风格智能图片生成 API"
+    "OpenAIStyleSmartAPI": "OpenAI 风格智能图片生成 API",
+    "GeminiHTTPImageAPI": "Gemini HTTP 图片生成 API",
 }
